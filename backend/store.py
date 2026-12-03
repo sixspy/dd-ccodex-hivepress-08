@@ -134,6 +134,15 @@ CREATE TABLE IF NOT EXISTS cold_placements (
   operator TEXT DEFAULT ''
 );
 
+-- 同一冷位只能被一笔正式入架占用（DB 层兜底，防容量与占用错位）
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cold_placements_slot
+  ON cold_placements(slot_code);
+
+CREATE TABLE IF NOT EXISTS cold_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  capacity_slots INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS outbound_cuts (
   id INTEGER PRIMARY KEY,
   cut_code TEXT NOT NULL UNIQUE,

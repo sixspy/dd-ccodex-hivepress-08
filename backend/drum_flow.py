@@ -4,9 +4,12 @@ from __future__ import annotations
 import secrets
 from datetime import datetime, timezone
 
-from backend import store
-from backend.mutex import acquire, release, require_holder
+from backend import cold_flow, store
+from backend.mutex import acquire, release, require_holder, write_guard
 from backend.policy import PolicyError, assert_session_closed
+
+# 冷库入架全局令牌：满位入架争用由此串行化，败方零脏增。
+PLACE_LOCK = "cold:place"
 
 
 def list_drums(conn) -> list[dict]:
@@ -177,27 +180,45 @@ def place_cold(conn, drum_id: int, slot_code: str, fill_id: int | None, actor: s
     drum = get_drum(conn, drum_id)
     if not drum:
         raise LookupError("蜜桶不存在")
+    if not str(slot_code or "").strip():
+        raise PolicyError("冷位号不能为空")
     if fill_id is not None:
         fill = get_fill(conn, fill_id)
         if not fill or fill["drum_id"] != drum_id:
             raise PolicyError("桶批与蜜桶不匹配")
         if not fill["sealed"]:
             raise PolicyError("未封存桶批禁止入冷位")
-    now = datetime.now(timezone.utc).isoformat()
-    conn.execute(
-        "UPDATE drum_units SET cold_slot=?, updated_at=? WHERE id=?",
-        (slot_code, now, drum_id),
-    )
-    cur = conn.execute(
-        """INSERT INTO cold_placements(drum_id, slot_code, fill_id, placed_at, operator)
-           VALUES (?,?,?,?,?)""",
-        (drum_id, slot_code, fill_id, now, actor),
-    )
-    pid = cur.lastrowid
-    store.write_journal(
-        conn, actor, "cold.place", f"placement:{pid}", {"slot": slot_code}
-    )
-    conn.commit()
+
+    # 甲写法：容量校验与正式入架落表置于同一数据库事务，并以全局入架令牌串行化。
+    # write_guard 把整段 check-then-act 在单进程多线程下原子化，杜绝真实并发超占。
+    with write_guard():
+        acquire(conn, PLACE_LOCK, actor)
+        try:
+            require_holder(conn, PLACE_LOCK, actor)
+            try:
+                # 满位禁入架 / 同冷位禁重；命中即抛错，回滚保证入架关系与占用计数同败零脏增。
+                cold_flow.assert_slot_available(conn, str(slot_code).strip())
+                now = datetime.now(timezone.utc).isoformat()
+                conn.execute(
+                    "UPDATE drum_units SET cold_slot=?, updated_at=? WHERE id=?",
+                    (str(slot_code).strip(), now, drum_id),
+                )
+                cur = conn.execute(
+                    """INSERT INTO cold_placements(drum_id, slot_code, fill_id, placed_at, operator)
+                       VALUES (?,?,?,?,?)""",
+                    (drum_id, str(slot_code).strip(), fill_id, now, actor),
+                )
+                pid = cur.lastrowid
+                store.write_journal(
+                    conn, actor, "cold.place", f"placement:{pid}", {"slot": slot_code}
+                )
+                conn.commit()
+            except Exception:
+                # 同败零脏增：入架关系与占用计数任一失败，整笔回滚，不留半行。
+                conn.rollback()
+                raise
+        finally:
+            release(conn, PLACE_LOCK, actor)
     return store.fetchone(conn, "SELECT * FROM cold_placements WHERE id=?", (pid,))
 
 

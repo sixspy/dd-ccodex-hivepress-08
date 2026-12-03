@@ -17,6 +17,20 @@
       </div>
     </div>
 
+    <div class="card">
+      <h2>冷库容量对账</h2>
+      <p class="muted">容量与占用同屏核对；满位时落位入口如实报红禁用，禁止映成可入架假绿。</p>
+      <div class="grid four" id="coldStats"></div>
+      <div class="row">
+        <div>
+          <label>设置冷库货位容量</label>
+          <input id="capacity_input" type="number" min="1" step="1" />
+        </div>
+        <button id="setCapacity" type="button">保存容量</button>
+      </div>
+      <div id="coldFullBanner" class="hero-note" style="display:none"></div>
+    </div>
+
     <div class="grid two">
       <div class="card">
         <h2>落冷位</h2>
@@ -63,6 +77,42 @@
       const tickets = await HP.api("/api/grades");
       const placements = await HP.api("/api/cold/placements");
       const cuts = await HP.api("/api/outbound");
+      const cold = (await HP.api("/api/dashboard")).cold;
+
+      // 容量与占用同屏：满位如实报红，绝不映成可入架假绿
+      const statCells = [
+        ["冷库容量", cold.capacity_slots, "货位"],
+        ["已占用", cold.occupied_slots, "正式入架"],
+        ["可空位", cold.available_slots, cold.is_full ? "已满位" : "可入架"],
+        ["满位状态", cold.is_full ? "满" : "未满", `${cold.occupied_slots}/${cold.capacity_slots}`],
+      ];
+      document.getElementById("coldStats").innerHTML = statCells
+        .map(([t, v, s]) => {
+          const warn = (t === "可空位" && cold.is_full) || (t === "满位状态" && cold.is_full);
+          return `<div class="card" style="margin:0">
+            <div class="muted">${t}</div>
+            <div class="stat ${warn ? "warn" : ""}">${v}</div>
+            <div class="muted">${s}</div>
+          </div>`;
+        })
+        .join("");
+
+      const banner = document.getElementById("coldFullBanner");
+      const placeBtn = document.getElementById("place");
+      if (cold.is_full) {
+        banner.style.display = "block";
+        banner.textContent = `冷库货位已满（占用 ${cold.occupied_slots}/${cold.capacity_slots}），禁止继续入架；请先出库腾位。`;
+        placeBtn.disabled = true;
+        placeBtn.title = "冷库满位，禁入架";
+      } else {
+        banner.style.display = "none";
+        placeBtn.disabled = false;
+        placeBtn.title = "";
+      }
+      if (!document.getElementById("capacity_input").value) {
+        document.getElementById("capacity_input").value = cold.capacity_slots;
+      }
+
       HP.fillSelect(document.getElementById("drum_id"), drums, "id", (d) => d.drum_code);
       HP.fillSelect(document.getElementById("drum_id2"), drums, "id", (d) => `${d.drum_code} · 余${d.residual_kg}`);
       const sealed = fills.filter((f) => f.sealed);
@@ -91,6 +141,20 @@
         )
         .join("");
     }
+
+    document.getElementById("setCapacity").onclick = async () => {
+      const value = Number(document.getElementById("capacity_input").value);
+      try {
+        await HP.api("/api/cold/capacity", {
+          method: "POST",
+          body: { capacity_slots: value },
+        });
+        HP.toast("冷库容量已更新");
+        refresh();
+      } catch (e) {
+        HP.toast(e.message, true);
+      }
+    };
 
     document.getElementById("place").onclick = async () => {
       const fid = document.getElementById("fill_id").value;

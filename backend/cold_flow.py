@@ -7,6 +7,77 @@ from backend import store
 from backend.mutex import acquire, release, require_holder
 from backend.policy import PolicyError, assert_formal_ticket
 
+# 冷库默认容量（货位数）。未显式配置时按此兜底，绝不把满位映成可入架。
+DEFAULT_COLD_CAPACITY = 12
+SETTING_ROW_ID = 1
+
+
+def ensure_settings(conn) -> dict:
+    """确保冷库容量配置存在，返回该行。"""
+    row = store.fetchone(conn, "SELECT * FROM cold_settings WHERE id=?", (SETTING_ROW_ID,))
+    if row is None:
+        conn.execute(
+            "INSERT INTO cold_settings(id, capacity_slots) VALUES (?,?)",
+            (SETTING_ROW_ID, DEFAULT_COLD_CAPACITY),
+        )
+        conn.commit()
+        row = store.fetchone(
+            conn, "SELECT * FROM cold_settings WHERE id=?", (SETTING_ROW_ID,)
+        )
+    return row
+
+
+def get_capacity(conn) -> int:
+    return int(ensure_settings(conn)["capacity_slots"])
+
+
+def occupied_slots(conn) -> int:
+    """正式占用货位数：以入架关系 cold_placements 的去重冷位为准（真相源）。"""
+    row = store.fetchone(
+        conn, "SELECT COUNT(DISTINCT slot_code) AS n FROM cold_placements"
+    )
+    return int(row["n"]) if row else 0
+
+
+def assert_slot_available(conn, slot_code: str) -> None:
+    """满位禁入架 + 冷位占用禁重；不通过即抛策略错误，且此前未写任何正式行。"""
+    capacity = get_capacity(conn)
+    used = occupied_slots(conn)
+    if used >= capacity:
+        raise PolicyError(f"冷库货位已满（占用 {used}/{capacity}），禁止入架")
+    hit = store.fetchone(
+        conn, "SELECT id FROM cold_placements WHERE slot_code=? LIMIT 1", (slot_code,)
+    )
+    if hit is not None:
+        raise PolicyError(f"冷位 {slot_code} 已被占用，禁止重复入架")
+
+
+def set_capacity(conn, capacity_slots: int, *, actor: str) -> dict:
+    """调整冷库容量；禁止把容量压到当前占用之下而制造满位假账。"""
+    if isinstance(capacity_slots, bool) or not isinstance(capacity_slots, int):
+        raise PolicyError("冷库容量须为整数")
+    if capacity_slots <= 0:
+        raise PolicyError("冷库容量须为正整数")
+    used = occupied_slots(conn)
+    if capacity_slots < used:
+        raise PolicyError(
+            f"新容量 {capacity_slots} 低于当前占用 {used}，禁止压容量制造满位假账"
+        )
+    ensure_settings(conn)
+    conn.execute(
+        "UPDATE cold_settings SET capacity_slots=? WHERE id=?",
+        (capacity_slots, SETTING_ROW_ID),
+    )
+    store.write_journal(
+        conn,
+        actor,
+        "cold.capacity",
+        "cold_settings:1",
+        {"capacity_slots": capacity_slots, "occupied_slots": used},
+    )
+    conn.commit()
+    return cold_board(conn)
+
 
 def list_placements(conn) -> list[dict]:
     return store.fetchall(
@@ -112,9 +183,18 @@ def cold_board(conn) -> dict:
     cuts = list_cuts(conn)
     drums = store.fetchall(conn, "SELECT * FROM drum_units")
     slotted = sum(1 for d in drums if d.get("cold_slot"))
+    # 占用以正式入架关系去重冷位为准，与桶标记互为对账，杜绝假绿。
+    occupied = occupied_slots(conn)
+    capacity = get_capacity(conn)
+    available = max(0, capacity - occupied)
     return {
         "placement_count": len(placements),
         "cut_count": len(cuts),
         "slotted_drums": slotted,
         "residual_kg_total": round(sum(float(d["residual_kg"]) for d in drums), 2),
+        # 容量与占用同屏：满位如实报红，不映成可入架假绿
+        "capacity_slots": capacity,
+        "occupied_slots": occupied,
+        "available_slots": available,
+        "is_full": occupied >= capacity,
     }

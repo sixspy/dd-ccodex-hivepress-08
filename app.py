@@ -459,6 +459,37 @@ def api_placements(authorization: str | None = Header(default=None)):
     return cold_flow.list_placements(db())
 
 
+class ColdCapacityBody(BaseModel):
+    capacity_slots: int
+
+
+@app.get("/api/cold/capacity")
+def api_cold_capacity(authorization: str | None = Header(default=None)):
+    actor_from(authorization)
+    conn = db()
+    return {
+        "capacity_slots": cold_flow.get_capacity(conn),
+        "occupied_slots": cold_flow.occupied_slots(conn),
+        "available_slots": max(
+            0, cold_flow.get_capacity(conn) - cold_flow.occupied_slots(conn)
+        ),
+        "is_full": cold_flow.occupied_slots(conn) >= cold_flow.get_capacity(conn),
+    }
+
+
+@app.post("/api/cold/capacity")
+def api_set_cold_capacity(
+    body: ColdCapacityBody, authorization: str | None = Header(default=None)
+):
+    user = actor_from(authorization, write=True)
+    try:
+        return cold_flow.set_capacity(
+            db(), body.capacity_slots, actor=user["login_name"]
+        )
+    except Exception as e:
+        raise map_err(e) from e
+
+
 @app.get("/api/outbound")
 def api_outbound(authorization: str | None = Header(default=None)):
     actor_from(authorization)

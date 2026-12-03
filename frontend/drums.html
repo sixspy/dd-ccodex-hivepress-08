@@ -36,6 +36,12 @@
     </div>
 
     <div class="card">
+      <h2>冷库入架占用</h2>
+      <p class="muted">容量与占用同屏；满位时新封存桶批禁止入冷位，须先出库腾位。</p>
+      <div class="grid four" id="coldStats"></div>
+    </div>
+
+    <div class="card">
       <h2>蜜桶</h2>
       <table>
         <thead><tr><th>桶号</th><th>容量</th><th>余量</th><th>冷位</th><th>状态</th></tr></thead>
@@ -61,6 +67,25 @@
       const drums = await HP.api("/api/drums");
       const fills = await HP.api("/api/fills");
       const sessions = await HP.api("/api/sessions");
+      const cold = (await HP.api("/api/dashboard")).cold;
+
+      const statCells = [
+        ["冷库容量", cold.capacity_slots, "货位"],
+        ["已占用", cold.occupied_slots, "正式入架"],
+        ["可空位", cold.available_slots, cold.is_full ? "已满位" : "可入架"],
+        ["满位状态", cold.is_full ? "满" : "未满", `${cold.occupied_slots}/${cold.capacity_slots}`],
+      ];
+      document.getElementById("coldStats").innerHTML = statCells
+        .map(([t, v, s]) => {
+          const warn = (t === "可空位" && cold.is_full) || (t === "满位状态" && cold.is_full);
+          return `<div class="card" style="margin:0">
+            <div class="muted">${t}</div>
+            <div class="stat ${warn ? "warn" : ""}">${v}</div>
+            <div class="muted">${s}</div>
+          </div>`;
+        })
+        .join("");
+
       HP.fillSelect(document.getElementById("drum_id"), drums, "id", (d) => `${d.drum_code} · 余${d.residual_kg}`);
       HP.fillSelect(
         document.getElementById("session_id"),

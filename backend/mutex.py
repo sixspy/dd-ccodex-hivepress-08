@@ -1,11 +1,17 @@
 """写口互斥。"""
 from __future__ import annotations
 
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
 
 from backend import store
+
+# 单服务单进程部署：进程内写闸把 check-then-act 临界区整体串行化，
+# 弥补单共享 sqlite 连接上「读占用→判断→插入」在多线程下不原子的竞态。
+_WRITE_GUARD = threading.RLock()
 
 
 def acquire(conn, lock_name: str, actor: str, ttl_seconds: int = 120) -> dict:
@@ -66,3 +72,13 @@ def list_state(conn) -> dict:
             conn, "SELECT * FROM mutex_traces ORDER BY id DESC LIMIT 80"
         ),
     }
+
+
+@contextmanager
+def write_guard():
+    """进程内排他写闸：临界区内的容量校验与正式落表对外原子可见。"""
+    _WRITE_GUARD.acquire()
+    try:
+        yield
+    finally:
+        _WRITE_GUARD.release()
